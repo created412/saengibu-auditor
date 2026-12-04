@@ -1655,36 +1655,42 @@
 
   /**
    * students: [{ id, name, text, source }]
+   * opts.dismissedFor(id, row) : 교사가 '유지'한 이슈 서명 — 목록에서 빠지고 감점은 남는다
+   * opts.verifiedFor(id, row)  : 교사가 '확인함'으로 둔 이슈 서명 — 감점도 없앤다(개별 감사와 같게)
+   *   row 는 그 줄(students 의 객체) — 학번이 겹쳐도 줄마다 제 판단을 읽을 수 있다
+   * results[i].idx = i — 카드에서 그 줄을 열 때 쓴다
    */
   function classAudit(students, opts = {}) {
     const dismissedFor = opts.dismissedFor || (() => new Set());
+    const verifiedFor = opts.verifiedFor || (() => new Set());
     const first = students.map((st) => {
-      const a = audit(st.text, { sources: st.source, dismissed: dismissedFor(st.id) });
+      const a = audit(st.text, { sources: st.source, dismissed: dismissedFor(st.id, st), verified: verifiedFor(st.id, st) });
       return { st, a, grams: trigrams(st.text), skeleton: a.skeleton, stems: new Set(a.specific) };
     });
     const df = new Map();
     first.forEach((r) => r.stems.forEach((x) => df.set(x, (df.get(x) || 0) + 1)));
 
     const pairs = [];
-    const maxSim = new Map();
+    // 줄마다 따로 센다 — 학번이 겹치는 두 줄(같은 줄을 두 번 붙임 · 한 학생 두 과목)도 서로 견주고, 남의 점수를 가져오지 않는다
+    const maxSim = first.map(() => 0);
     for (let i = 0; i < first.length; i++) {
       for (let j = i + 1; j < first.length; j++) {
         const sim = similarity(first[i], first[j]);
         const id1 = first[i].st.id;
         const id2 = first[j].st.id;
         if (sim.score >= 0.6) pairs.push({ a: id1, b: id2, score: sim.score, expr: sim.expr, struct: sim.struct });
-        maxSim.set(id1, Math.max(maxSim.get(id1) || 0, sim.score));
-        maxSim.set(id2, Math.max(maxSim.get(id2) || 0, sim.score));
+        maxSim[i] = Math.max(maxSim[i], sim.score);
+        maxSim[j] = Math.max(maxSim[j], sim.score);
       }
     }
     pairs.sort((x, y) => y.score - x.score);
 
-    const results = first.map((r) => {
+    const results = first.map((r, i) => {
       const a = audit(r.st.text, {
-        sources: r.st.source, dismissed: dismissedFor(r.st.id),
-        classCtx: { df, n: students.length, maxSim: maxSim.get(r.st.id) || 0 },
+        sources: r.st.source, dismissed: dismissedFor(r.st.id, r.st), verified: verifiedFor(r.st.id, r.st),
+        classCtx: { df, n: students.length, maxSim: maxSim[i] },
       });
-      return { ...r.st, audit: a, maxSim: maxSim.get(r.st.id) || 0, verdict: verdict(a) };
+      return { ...r.st, idx: i, audit: a, maxSim: maxSim[i], verdict: verdict(a) };
     });
 
     // 세특 DNA: 같은 문장 구조를 공유하는 학생 묶음
@@ -1741,6 +1747,36 @@
     };
   }
 
+  /**
+   * 학급의 다른 학생들 — 학급 카드를 눌러 연 세특을 반과 견줘 감사할 때(auditInClass) 쓴다.
+   * who: 그 학생의 줄(students 안의 객체) 또는 학번. 줄로 주면 학번이 같은 다른 줄도 '다른 학생'으로 센다(classAudit 과 같게).
+   * 반의 글이 바뀌면(다른 학생을 고침) 다시 만들어야 한다.
+   */
+  function classPeers(students, who) {
+    const me = typeof who === 'object' && who ? who : students.find((st) => st.id === who);
+    const others = students.filter((st) => st !== me).map((st) => {
+      const a = audit(st.text, { sources: st.source });
+      return { grams: trigrams(st.text), skeleton: a.skeleton, stems: new Set(a.specific) };
+    });
+    const df = new Map();
+    others.forEach((o) => o.stems.forEach((x) => df.set(x, (df.get(x) || 0) + 1)));
+    return { n: students.length, others, df };
+  }
+
+  /**
+   * 한 학생의 세특을 반과 견줘 감사 — classAudit 이 그 학생에게 매기는 점수와 같다(고유성 · 중복안전성에 반이 들어간다).
+   * 글을 고치면 고친 글로 다시 견준다. peers 가 없으면 audit 과 같다.
+   */
+  function auditInClass(text, opts = {}, peers = null) {
+    const a = audit(text, { ...opts, classCtx: undefined });
+    if (!peers) return a;
+    const df = new Map(peers.df);
+    new Set(a.specific).forEach((x) => df.set(x, (df.get(x) || 0) + 1));
+    const me = { grams: trigrams(text), skeleton: a.skeleton };
+    const maxSim = peers.others.reduce((m, o) => Math.max(m, similarity(me, o).score), 0);
+    return audit(text, { ...opts, classCtx: { df, n: peers.n, maxSim } });
+  }
+
   /** 문장 단위 비교: 원문에 없던 문장 수 */
   function changedSentences(original, revised) {
     const orig = new Set(ko.splitSentences(original).map((s) => s.text));
@@ -1771,7 +1807,7 @@
   SA.engine = {
     ISSUE_META, GRADE, audit, verdict, buildQuestion, topQuestions, expectedScore, applyAnswer, applyAnswers, guard,
     rebuildSuggestions, composeSentence, fragments, slotState, setUserBrands,
-    classAudit, findEvidence, changedSentences, diffWords, splitClauses, skeletonOf,
+    classAudit, classPeers, auditInClass, findEvidence, changedSentences, diffWords, splitClauses, skeletonOf,
     specificStems, evidenceStrength,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = SA.engine;

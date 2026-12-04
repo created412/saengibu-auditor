@@ -72,9 +72,30 @@
     idx: 0,
   };
 
+  // 학급 카드에서 연 세특(S.origin)이 견줄 반의 다른 학생들. 반에서 다른 학생을 고치면(C.ver 가 바뀜) 새로 센다 — 카드와 같게.
+  // 다른 반을 새로 시작했으면(C.students 가 바뀜) 열 때의 반과 그대로 견준다.
+  function classMoved() {
+    const o = S.origin;
+    return !!o && o.students === C.students && C.students.includes(o.row) && S.peersVer !== C.ver;
+  }
+
+  function peersNow() {
+    const o = S.origin;
+    if (!o) return null;
+    if (classMoved()) {
+      const before = S.peersVer;
+      S.peers = E.classPeers(C.students, o.row);
+      S.peersVer = C.ver;
+      // 이미 연 사례면 처음 점수도 지금 반으로 — 원문 · 열 때의 판단 그대로
+      if (before !== -1 && S.first) S.first = E.auditInClass(S.original, { sources: S.source, dismissed: new Set(o.dismissed), verified: new Set(o.verified) }, S.peers);
+    }
+    return S.peers || null;
+  }
+
   function reauditSingle() {
     const t0 = performance.now();
-    S.audit = E.audit(S.text, { sources: S.source, dismissed: S.dismissed, verified: S.verified });
+    // 학급 카드에서 연 세특은 반과 견줘(고유성 · 중복안전성) 매긴다 — 카드에 적힌 점수와 같게. 글을 고치면 고친 글로 다시 견준다
+    S.audit = E.auditInClass(S.text, { sources: S.source, dismissed: S.dismissed, verified: S.verified }, peersNow());
     S.auditMs = performance.now() - t0;
     if (S.cases) S.cases[S.idx] = packCase(); // 사례를 옮겨 다녀도 작업 내용이 남는다
   }
@@ -83,7 +104,8 @@
     return { text: S.text, facts: [...S.facts], confirmed: S.confirmed, dismissed: new Set(S.dismissed), verified: new Set(S.verified) };
   }
 
-  function startSingle(text, source, asNewCase) {
+  // origin: 학급 카드에서 열 때 { row(그 학생 줄), students(그 반), title, label, dismissed, verified(열 때 교사가 둔 판단) }
+  function startSingle(text, source, asNewCase, origin) {
     if (asNewCase && (S.original || '').trim()) {
       saveCase();
       S.cases.push({ original: '', text: '', source: '', facts: [], confirmed: 0, dismissed: new Set(), verified: new Set(), history: [], first: null, stage: 'input' });
@@ -91,7 +113,10 @@
     }
     Object.assign(S, {
       stage: 'report', original: text.trim(), text: text.trim(), source: (source || '').trim(),
-      facts: [], confirmed: 0, dismissed: new Set(), verified: new Set(), history: [], panel: null, drafts: {}, editing: false,
+      facts: [], confirmed: 0, dismissed: new Set(origin ? origin.dismissed : []), verified: new Set(origin ? origin.verified : []),
+      // 같은 사례를 다시 감사하면(이 세특 다시 입력) 견주던 반을 그대로 쓴다
+      origin: origin || null, peers: origin && origin === S.origin ? S.peers : null, peersVer: origin && origin === S.origin ? S.peersVer : -1,
+      history: [], panel: null, drafts: {}, editing: false,
     });
     reauditSingle();
     S.first = S.audit;
@@ -113,6 +138,7 @@
     return {
       original: S.original, text: S.text, source: S.source, facts: [...S.facts], confirmed: S.confirmed,
       dismissed: new Set(S.dismissed), verified: new Set(S.verified), history: [...S.history], first: S.first, stage: S.stage,
+      origin: S.origin || null, peers: S.peers || null, peersVer: S.peersVer,
     };
   }
 
@@ -120,7 +146,8 @@
     Object.assign(S, {
       original: c.original, text: c.text, source: c.source, facts: [...c.facts], confirmed: c.confirmed,
       dismissed: new Set(c.dismissed), verified: new Set(c.verified), history: [...c.history], first: c.first,
-      stage: c.stage, panel: null, drafts: {}, editing: false,
+      stage: c.stage, origin: c.origin || null, peers: c.peers || null, peersVer: c.peersVer === undefined ? -1 : c.peersVer,
+      panel: null, drafts: {}, editing: false,
     });
     if (S.stage === 'report') reauditSingle(); else S.audit = null;
   }
@@ -181,6 +208,7 @@
       <div class="card card-pad stack">
         <div class="row" style="justify-content:space-between"><h2>세특 한 편 감사</h2><span class="pill-badge">개별 감사</span></div>
         ${S.cases.length > 1 ? caseNav() : ''}
+        ${S.origin ? `<p class="small muted" style="margin:0">학급 「${esc(S.origin.title)}」 ${esc(S.origin.label)} 학생의 세특입니다 — 감사하면 학급 카드처럼 반의 다른 세특과 견줘 매깁니다.</p>` : ''}
         <label class="field"><span>세특 원문</span>
           <textarea id="inText" rows="7" placeholder="과목별 세부능력 및 특기사항을 붙여넣으세요.">${esc(text)}</textarea>
         </label>
@@ -641,6 +669,7 @@
   function renderSingle() {
     const root = $('#view-single');
     stage.stop();
+    if (S.stage === 'report' && classMoved()) reauditSingle(); // 반에서 다른 학생을 고친 뒤 돌아오면 지금 반과 다시 견준다
     keepScroll(() => { root.innerHTML = S.stage === 'input' ? renderSingleInput() : renderSingleReport(); });
     if (S.panel) requestAnimationFrame(positionPopover);
     // 연출은 ‘마지막 렌더’에서 시작한다 (해시 변경 등으로 곧바로 다시 그려지면 앞선 예약은 취소)
@@ -919,6 +948,7 @@
 
   /* ═════════════ 학급 감사 ═════════════ */
   const C = {
+    ver: 0, // 반의 글 · 판단이 바뀔 때마다 늘어난다 — 카드에서 연 세특이 반을 다시 셀 때를 안다
     stage: 'input', title: '', raw: '', parsed: [], students: [],
     before: null, now: null, queue: [], pos: 0, drafts: {}, last: null,
   };
@@ -1019,17 +1049,10 @@
   }
 
   function classReaudit() {
-    const byId = new Map(C.students.map((s) => [s.id, s]));
-    C.now = E.classAudit(C.students, { dismissedFor: (id) => byId.get(id).dismissed });
-    // 교사 확인(오탐·직접 확인)은 감점 없이 제외
-    C.now.results.forEach((r) => {
-      const st = byId.get(r.id);
-      if (!st.verified.size) return;
-      r.audit.issues = r.audit.issues.filter((i) => i.grade === 'danger' || !st.verified.has(i.signature));
-      r.audit.danger = r.audit.issues.filter((i) => i.grade === 'danger');
-      r.audit.caution = r.audit.issues.filter((i) => i.grade === 'caution');
-      r.verdict = E.verdict(r.audit);
-    });
+    // 교사 확인(오탐·직접 확인)은 감점 없이 제외 — 엔진이 개별 감사와 같은 방식으로 뺀다(전에는 목록에서만 빼고 감점은 남아 카드 점수가 낮았다)
+    // 판단은 그 줄에서 읽는다 — 학번이 겹쳐도 카드와 열린 세특이 같은 판단을 쓴다
+    C.now = E.classAudit(C.students, { dismissedFor: (id, row) => row.dismissed, verifiedFor: (id, row) => row.verified });
+    C.ver++;
   }
 
   function resultOf(id) { return C.now.results.find((r) => r.id === id); }
@@ -1085,7 +1108,7 @@
         <div class="cards">${list.map((r) => {
         const t = r.audit.danger[0] || [...r.audit.caution].filter((i) => i.type !== 'style').sort((x, y) => y.gain - x.gain)[0];
         const why = t ? (t.type === 'forbidden' ? t.titles.join('·') : t.label) : '기준 통과';
-        return `<button class="stu-card ${col.key}" type="button" data-act="open-single" data-id="${esc(r.id)}"
+        return `<button class="stu-card ${col.key}" type="button" data-act="open-single" data-id="${esc(r.id)}" data-k="${r.idx}"
             title="${esc(`${r.id} ${r.name} · ${r.audit.overall}점 · ${why}`)}">
             <span class="sc-name">${esc(r.name)}</span>
             <span class="sc-meta">${esc(r.id)}<b>${r.audit.overall}</b></span>
@@ -1175,7 +1198,7 @@
               <td class="num" style="color:var(--${barColor(r.audit.overall)})">${r.audit.overall}</td>
               <td><span class="pill ${r.verdict.key}">${esc(r.verdict.label)}</span></td>
               <td>${topIssue(r.audit)}</td><td class="num">${r.audit.swapRisk}%</td>
-              <td><button class="btn btn-sm" type="button" data-act="open-single" data-id="${esc(r.id)}">자세히</button></td></tr>`;
+              <td><button class="btn btn-sm" type="button" data-act="open-single" data-id="${esc(r.id)}" data-k="${r.idx}">자세히</button></td></tr>`;
           }).join('')}
         </tbody></table></div>
       </div>
@@ -1517,12 +1540,12 @@
 
     switch (act) {
       /* 개별 */
-      case 'single-demo':
-        S.original = demo.single.text; S.source = demo.single.source; render(); break;
+      case 'single-demo': // 예시는 다른 글 — 카드에서 연 사례였어도 반과 견주지 않는다
+        S.original = demo.single.text; S.source = demo.single.source; S.origin = null; S.peers = null; S.peersVer = -1; render(); break;
       case 'single-start': {
         const text = $('#inText').value.trim();
         if (text.length < 10) { toast('세특을 10자 이상 입력해 주세요.'); return; }
-        startSingle(text, $('#inSource').value);
+        startSingle(text, $('#inSource').value, false, S.origin); // 카드에서 연 사례면 같은 반과 계속 견준다
         break;
       }
       case 'card-open':
@@ -1758,7 +1781,8 @@
       }
       case 'reset-original':
         S.history.push(snapshot());
-        Object.assign(S, { text: S.original, facts: [], confirmed: 0, dismissed: new Set(), verified: new Set(), panel: null });
+        // 원문 · 열 때의 상태로 — 카드에서 연 세특은 그때 반에서 둔 판단(유지 · 확인함)까지
+        Object.assign(S, { text: S.original, facts: [], confirmed: 0, dismissed: new Set(S.origin ? S.origin.dismissed : []), verified: new Set(S.origin ? S.origin.verified : []), panel: null });
         reauditSingle(); render();
         break;
       case 'copy':
@@ -1854,9 +1878,12 @@
         render(); break;
       }
       case 'open-single': {
-        const st = studentOf(el.dataset.id);
-        startSingle(st.text, st.source, true);
-        toast(`${st.id} ${st.name} — 개별 감사 화면에서 보는 중입니다(학급 결과와는 따로 저장됩니다).`);
+        const st = C.students[+el.dataset.k] || studentOf(el.dataset.id); // 줄 번호로 — 학번이 겹쳐도 누른 카드의 줄
+        startSingle(st.text, st.source, true, {
+          row: st, students: C.students, title: C.title, label: `${st.id} ${st.name}`,
+          dismissed: new Set(st.dismissed), verified: new Set(st.verified), // 열 때의 판단 — 반에서 나중에 바뀌어도 「⟲ 원문」 은 이것으로
+        });
+        toast(`${st.id} ${st.name} — 개별 감사 화면에서 보는 중입니다. 점수는 학급 카드처럼 반의 다른 세특과 견준 값이고, 고친 내용은 학급 결과와 따로 저장됩니다.`);
         break;
       }
       case 'export-csv':
